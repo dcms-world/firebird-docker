@@ -1,0 +1,56 @@
+name: Check for new Firebird releases
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # weekly: compare upstream releases against existing version branches
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: check-new-firebird-releases
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare upstream Firebird releases (2.5.x/3.0.x/4.0.x/5.0.x) to existing version branches
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          lines='2.5 3.0 4.0 5.0'
+          releases=$(gh api repos/FirebirdSQL/firebird/releases --paginate --jq '.[].tag_name' | sed -E 's/^[vV]//')
+          branches=$(gh api "repos/$REPO/branches" --paginate --jq '.[].name')
+          missing=""
+          for tag in $releases; do
+            for line in $lines; do
+              if [[ $tag == "$line".* ]] && ! grep -qxF "$tag" <<< "$branches"; then
+                missing="$missing $tag"
+              fi
+            done
+          done
+          missing=$(xargs <<< "$missing")
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+      - name: Open or update tracking issue
+        if: steps.diff.outputs.missing != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MISSING: ${{ steps.diff.outputs.missing }}
+        run: |
+          set -euo pipefail
+          title='Neue Firebird-Releases ohne Docker-Image'
+          body=$(printf 'Folgende Firebird-Releases (2.5.x/3.0.x/4.0.x/5.0.x) haben noch keinen Versions-Branch in diesem Repo:\n\n%s\n\nAblauf fuer eine neue Version siehe README.md, Abschnitt "For new versions".' "$(tr ' ' '\n' <<< "$MISSING")")
+          existing=$(gh issue list --repo "$REPO" --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [[ -n "$existing" ]]; then
+            gh issue edit "$existing" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi

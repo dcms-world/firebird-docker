@@ -2,8 +2,13 @@ name: Check for new Firebird releases
 
 on:
   schedule:
-    - cron: '0 6 * * 1' # weekly: compare upstream releases against existing version branches
+    - cron: '0 6 * * 1' # weekly: compare stable releases against branches and Docker Hub tags
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check without creating or updating a tracking issue
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -18,36 +23,73 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Compare upstream Firebird releases (2.5.x/3.0.x/4.0.x/5.0.x) to existing version branches
+      - name: Compare stable Firebird releases with GitHub branches and Docker Hub tags
         id: diff
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          lines='2.5 3.0 4.0 5.0'
-          releases=$(gh api repos/FirebirdSQL/firebird/releases --paginate --jq '.[].tag_name' | sed -E 's/^[vV]//')
-          branches=$(gh api "repos/$REPO/branches" --paginate --jq '.[].name')
-          missing=""
-          for tag in $releases; do
-            for line in $lines; do
-              if [[ $tag == "$line".* ]] && ! grep -qxF "$tag" <<< "$branches"; then
-                missing="$missing $tag"
-              fi
-            done
+          releases=$(gh api 'repos/FirebirdSQL/firebird/releases?per_page=100' --paginate --jq '
+            .[] | select(.draft == false and .prerelease == false) | .tag_name
+            | if test("^R[0-9]+_[0-9]+_[0-9]+$") then ltrimstr("R") | gsub("_"; ".") else sub("^[vV]"; "") end
+            | select(test("^(2\\.5|3\\.0|4\\.0|5\\.0)\\.[0-9]+$"))' | sort -Vu)
+          if [[ -z "$releases" ]]; then
+            echo 'No supported stable Firebird releases returned' >&2
+            exit 1
+          fi
+          branches=$(gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name')
+
+          hub='https://hub.docker.com/v2/repositories/dcms/firebird-docker/tags'
+          url="$hub?page_size=100&ordering=name"
+          tags=()
+          while [[ -n "$url" ]]; do
+            if [[ "$url" != "$hub?"* ]]; then
+              echo 'Unexpected Docker Hub pagination URL' >&2
+              exit 1
+            fi
+            page=$(curl --fail --silent --show-error --retry 3 --max-time 20 "$url")
+            count=$(jq -er '.count | numbers' <<< "$page")
+            names=$(jq -r '.results | if type != "array" then error("Expected a tag list") else .[] | .name | if type == "string" and length > 0 then . else error("Invalid tag name") end end' <<< "$page")
+            if [[ -n "$names" ]]; then
+              mapfile -t -O "${#tags[@]}" tags <<< "$names"
+            fi
+            url=$(jq -er 'if has("next") and (.next == null or (.next | type == "string")) then .next // "" else error("Invalid next page") end' <<< "$page")
           done
-          missing=$(xargs <<< "$missing")
-          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+          if [[ ${#tags[@]} != "$count" || $(printf '%s\n' "${tags[@]}" | sort -u | wc -l) -ne "$count" ]]; then
+            echo 'Incomplete Docker Hub tag inventory' >&2
+            exit 1
+          fi
+
+          missing_branches=()
+          missing_images=()
+          while IFS= read -r version; do
+            grep -qxF "$version" <<< "$branches" || missing_branches+=("$version")
+            printf '%s\n' "${tags[@]}" | grep -xF "$version" >/dev/null || missing_images+=("$version")
+          done <<< "$releases"
+          printf 'missing_branches=%s\nmissing_images=%s\n' "${missing_branches[*]}" "${missing_images[*]}" | tee -a "$GITHUB_OUTPUT"
       - name: Open or update tracking issue
-        if: steps.diff.outputs.missing != ''
+        if: >-
+          (github.event_name == 'schedule' || !inputs.dry_run) &&
+          (steps.diff.outputs.missing_branches != '' || steps.diff.outputs.missing_images != '')
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          MISSING: ${{ steps.diff.outputs.missing }}
+          MISSING_BRANCHES: ${{ steps.diff.outputs.missing_branches }}
+          MISSING_IMAGES: ${{ steps.diff.outputs.missing_images }}
         run: |
           set -euo pipefail
+          list_versions() {
+            local -a versions
+            read -r -a versions <<< "$1"
+            if (( ${#versions[@]} )); then
+              printf -- '- `%s`\n' "${versions[@]}"
+            else
+              printf 'Keine.\n'
+            fi
+          }
           title='Neue Firebird-Releases ohne Docker-Image'
-          body=$(printf 'Folgende Firebird-Releases (2.5.x/3.0.x/4.0.x/5.0.x) haben noch keinen Versions-Branch in diesem Repo:\n\n%s\n\nAblauf fuer eine neue Version siehe README.md, Abschnitt "For new versions".' "$(tr ' ' '\n' <<< "$MISSING")")
+          body=$(printf 'Stabile Firebird-Releases der Reihen 2.5, 3.0, 4.0 und 5.0 mit fehlenden Einträgen:\n\n### Fehlende GitHub-Versionsbranches\n%s\n\n### Fehlende Docker-Hub-Tags (`dcms/firebird-docker`)\n%s\n\nAblauf für neue Versionen: siehe README.md, Abschnitt "For new versions".' "$(list_versions "$MISSING_BRANCHES")" "$(list_versions "$MISSING_IMAGES")")
           existing=$(gh issue list --repo "$REPO" --state open --search "$title in:title" --json number --jq '.[0].number // empty')
           if [[ -n "$existing" ]]; then
             gh issue edit "$existing" --repo "$REPO" --body "$body"
